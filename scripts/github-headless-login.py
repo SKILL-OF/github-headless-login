@@ -345,6 +345,10 @@ def step_change_password(opener, current_password, new_password):
         fields['user[current_password]'] = current_password
         fields['user[password]'] = new_password
         fields['user[password_confirmation]'] = new_password
+    elif 'user[old_password]' in fields:
+        fields['user[old_password]'] = current_password
+        fields['user[password]'] = new_password
+        fields['user[password_confirmation]'] = new_password
     elif 'current_password' in fields:
         fields['current_password'] = current_password
         fields['password'] = new_password
