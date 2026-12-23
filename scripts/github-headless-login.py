@@ -617,6 +617,56 @@ def step_change_password(opener, current_password, new_password):
     raise RuntimeError(f"[pw] Password change outcome unclear at: {loc}")
 
 
+def step_revoke_pat(opener, name, password=None):
+    """Revoke a classic PAT by its display name via GitHub settings page."""
+    tokens_url = f'{BASE}/settings/tokens'
+    print(f"[revoke] Fetching tokens list...", file=sys.stderr)
+    resp = get(opener, tokens_url, referer=f'{BASE}/settings')
+    body = resp.read()
+    loc = resp.geturl()
+
+    if 'sessions/sudo' in loc:
+        if password is None:
+            raise RuntimeError("Sudo required but no password available")
+        step_sudo(opener, password)
+        resp = get(opener, tokens_url, referer=f'{BASE}/settings')
+        body = resp.read()
+        loc = resp.geturl()
+
+    text = body.decode('utf-8', errors='replace')
+    exact = list(re.finditer(r'>\s*' + re.escape(name) + r'\s*<', text))
+    if not exact:
+        raise RuntimeError(f"PAT '{name}' not found on tokens page — already revoked?")
+    if len(exact) > 1:
+        raise RuntimeError(f"PAT name '{name}' matches {len(exact)} tokens; refusing to guess")
+
+    name_idx = exact[0].start()
+    row_start = text.rfind('<li', 0, name_idx)
+    row_end = text.find('</li>', name_idx)
+    if row_start < 0 or row_end < 0:
+        raise RuntimeError(f"Could not bound the token row for '{name}'")
+    window = text[row_start:row_end]
+    form_matches = re.findall(r'action="(/settings/tokens/(\d+))"', window)
+    if len(form_matches) != 1:
+        raise RuntimeError(f"Expected one delete form in '{name}' row, found {len(form_matches)}")
+
+    action_path, token_id = form_matches[0]
+    delete_url = BASE + action_path
+
+    auth_match = re.search(r'name="authenticity_token"\s+value="([^"]+)"', window)
+    if not auth_match:
+        auth_match = re.search(r'name="authenticity_token"\s+value="([^"]+)"', text)
+    if not auth_match:
+        raise RuntimeError("authenticity_token not found on tokens page")
+
+    print(f"    Revoking token ID {token_id}...", file=sys.stderr)
+    fields = {'authenticity_token': auth_match.group(1), '_method': 'delete'}
+    resp = post(opener, delete_url, fields, referer=tokens_url)
+    after_url = resp.geturl()
+    print(f"    After revoke POST → {after_url}", file=sys.stderr)
+    print(f"[revoke] PAT '{name}' revoked.", file=sys.stderr)
+
+
 def step_create_pat(opener, name, scopes, password=None):
     new_url = f'{BASE}/settings/tokens/new'
     print("[4/4] Creating PAT...", file=sys.stderr)
@@ -635,6 +685,49 @@ def step_create_pat(opener, name, scopes, password=None):
         body = resp.read()
         final = resp.geturl()
         print(f"    GET tokens/new (after sudo) → {final}", file=sys.stderr)
+
+    # GitHub may show a periodic 2FA checkup page before allowing settings access.
+    # POST to the delay endpoint to dismiss it, then retry.
+    if 'two_factor_checkup' in final or 'two_factor_checkup' in body.decode('utf-8', errors='replace'):
+        print("    2FA checkup page — posting delay...", file=sys.stderr)
+        # GitHub no longer allows delaying — must complete TOTP verification.
+        # GET /settings/two_factor_checkup to get the TOTP entry form, submit it.
+        print("    Delay no longer available — completing TOTP verification for checkup...", file=sys.stderr)
+        resp2 = get(opener, BASE + '/settings/two_factor_checkup', referer=final)
+        body2 = resp2.read()
+        action2, fields2 = parse_form(body2, want_field='otp')
+        if not fields2:
+            action2, fields2 = parse_form(body2)
+        if 'authenticity_token' not in fields2:
+            raise RuntimeError("2FA checkup TOTP page: no authenticity_token found")
+        import time as _time
+        # Wait for next TOTP window to avoid reuse of login code
+        secs_into_window = int(_time.time()) % 30
+        if secs_into_window > 2:
+            wait = 31 - secs_into_window
+            print(f"    Waiting {wait}s for fresh TOTP window...", file=sys.stderr)
+            _time.sleep(wait)
+        # Re-fetch checkup page for fresh authenticity_token after wait
+        resp2 = get(opener, BASE + '/settings/two_factor_checkup', referer=final)
+        body2 = resp2.read()
+        action2, fields2 = parse_form(body2, want_field='otp')
+        if not fields2:
+            action2, fields2 = parse_form(body2)
+        totp_code = get_totp()
+        otp_field = 'app_otp' if 'app_otp' in fields2 else 'otp'
+        fields2[otp_field] = totp_code
+        fields2.setdefault('commit', 'Verify')
+        post_url2 = BASE + action2 if action2.startswith('/') else action2
+        print(f"    POST {post_url2} (checkup TOTP)", file=sys.stderr)
+        resp3 = post(opener, post_url2, fields2, referer=BASE + '/settings/two_factor_checkup')
+        after3 = resp3.geturl()
+        print(f"    After checkup TOTP POST → {after3}", file=sys.stderr)
+        if 'two_factor_checkup' in after3:
+            raise RuntimeError("Checkup TOTP rejected — code may be invalid or reused")
+        resp = get(opener, new_url, referer=f'{BASE}/settings/tokens')
+        body = resp.read()
+        final = resp.geturl()
+        print(f"    GET tokens/new (after 2FA checkup TOTP) → {final}", file=sys.stderr)
 
     # Find the token-creation form (action=/settings/tokens)
     p2 = AllFormsParser()
@@ -682,14 +775,6 @@ def step_create_pat(opener, name, scopes, password=None):
     if token_val:
         return token_val
 
-    # Dump body to temp file for diagnosis (filtered to exclude sensitive content)
-    dump_path = '/tmp/gh-pat-response.html'
-    try:
-        with open(dump_path, 'wb') as f:
-            f.write(body_bytes)
-        print(f"    Body dumped to {dump_path} ({len(body_bytes)} bytes)", file=sys.stderr)
-    except Exception:
-        pass
 
     # Not found — extract error messages (strip HTML/SVG tags to get plain text)
     import re, html as _html
@@ -716,7 +801,7 @@ def step_create_pat(opener, name, scopes, password=None):
     print(f"    Submitted expiry field: {expiry_field!r} = {fields.get(expiry_field, '(not in fields)')!r}", file=sys.stderr)
     # Check if token appears anywhere without quotes
     any_tok = re.findall(r'ghp_[A-Za-z0-9]{10,}', body_text)
-    print(f"    ghp_ in body: {bool(any_tok)} {any_tok[:1]}", file=sys.stderr)
+    print(f"    ghp_ in body: {bool(any_tok)} (value redacted)", file=sys.stderr)
     raise RuntimeError("Could not extract PAT from response page")
 
 
@@ -776,16 +861,22 @@ def main():
 
     # Session options
     ap.add_argument('--username', default=os.environ.get('GITHUB_USERNAME', 'aurora-thesean'))
-    ap.add_argument('--pat-name', default=os.environ.get('GH_PAT_NAME', 'aurora-agent'))
+    ap.add_argument('--pat-name', default=os.environ.get('GH_PAT_NAME'),
+                    help='issue-pat: name prefix (timestamp appended). revoke-pat: exact token name, required.')
     ap.add_argument('--scopes',
                     default=os.environ.get('GH_PAT_SCOPES', 'repo,gist,read:org,workflow'))
-    ap.add_argument('--mode', choices=['issue-pat', 'change-password'],
+    ap.add_argument('--mode', choices=['issue-pat', 'change-password', 'revoke-pat', 'save-firefox-login'],
                     default='issue-pat',
-                    help='issue-pat (default): login + create PAT → stdout. '
-                         'change-password: login + change account password; '
-                         'requires --new-slot-index N.')
+                    help='issue-pat (default): login + create PAT, store to keyring silently. '
+                         'change-password: login + change account password; requires --new-slot-index N. '
+                         'revoke-pat: login + revoke the PAT named by --pat-name. '
+                         'save-firefox-login: write the password for --slot-index N into Firefox saved logins.')
     ap.add_argument('--new-slot-index', type=int, default=None, metavar='N',
                     help='Rotation queue slot index for new password (change-password mode)')
+    ap.add_argument('--firefox-alias', action='append', default=None, metavar='NAME',
+                    help='Saved-login username to update in Firefox (repeatable; case-insensitive)')
+    ap.add_argument('--slot-index', type=int, default=None, metavar='N',
+                    help='Rotation queue slot index whose password is saved to Firefox (save-firefox-login mode)')
     ap.add_argument('--dry-run-assemble', action='store_true',
                     help='Decrypt and assemble credentials to verify vaults are readable, '
                          'then exit without making any network requests. '
@@ -809,6 +900,41 @@ def main():
         if args.new_slot_index is not None:
             _assemble_slot_credential(args.new_slot_index, cfg['AGE_KEY'], cfg['VAULT_DIR'])
             print(f"  Slot {args.new_slot_index} vault: OK", file=sys.stderr)
+        return
+
+    if args.mode == 'revoke-pat':
+        if not args.pat_name:
+            ap.error('revoke-pat requires --pat-name (exact token name) or GH_PAT_NAME')
+        password = None
+        try:
+            password = _assemble_credential(
+                card_id=cfg['CARD_ID'],
+                age_key=cfg['AGE_KEY'],
+                vault_dir=cfg['VAULT_DIR'],
+                pattern_vault=cfg.get('PATTERN_VAULT', 'gh-pattern.age'),
+                cards_subdir=cfg.get('CARDS_SUBDIR', 'cards'),
+            )
+            opener, _ = make_opener()
+            _do_login(opener, username, password)
+            step_revoke_pat(opener, args.pat_name, password=password)
+            print(f"Revoked: {args.pat_name}")
+            return
+        finally:
+            password = None
+
+    if args.mode == 'save-firefox-login':
+        if args.slot_index is None:
+            print("error: --mode save-firefox-login requires --slot-index N", file=sys.stderr)
+            sys.exit(1)
+        import firefox_store
+        password = None
+        try:
+            password = _assemble_slot_credential(args.slot_index, cfg['AGE_KEY'], cfg['VAULT_DIR'])
+            aliases = args.firefox_alias or [username]
+            updated = firefox_store.save_github_logins(password, aliases)
+        finally:
+            password = None
+        print(f"Firefox updated {len(updated)} saved login(s) {updated} (slot {args.slot_index}); password not shown")
         return
 
     if args.mode == 'change-password':
@@ -854,7 +980,7 @@ def main():
         )
 
         scopes = [s.strip() for s in args.scopes.split(',') if s.strip()]
-        pat_name = f"{args.pat_name}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
+        pat_name = f"{args.pat_name or 'aurora-agent'}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
 
         opener, _ = make_opener()
         _do_login(opener, username, password)
@@ -863,9 +989,30 @@ def main():
     finally:
         password = None
 
-    # PAT to stdout — caller pipes to: gh auth login --with-token
-    print(pat)
-    print(f"PAT issued: {pat_name}  scopes: {args.scopes}", file=sys.stderr)
+    # Store PAT to gh CLI keyring via stdin — NEVER print token to stdout
+    _gh = os.path.expanduser('~/.local/bin/gh')
+    r_store = subprocess.run(
+        [_gh, 'auth', 'login', '--with-token'],
+        input=pat + '\n', capture_output=True, text=True,
+    )
+    if r_store.returncode != 0:
+        raise RuntimeError(f"gh auth login --with-token failed: {r_store.stderr.strip()}")
+
+    # Store to age vault for recovery by gh-token-login.sh
+    _age_key = cfg.get('AGE_KEY', os.path.expanduser('~/.aurora-agent/keys/totp-key.txt'))
+    _vault_path = os.path.expanduser('~/.aurora-agent/secrets/gh-oauth-token.age')
+    try:
+        _r_pub = subprocess.run(['age-keygen', '-y', _age_key], capture_output=True, text=True)
+        if _r_pub.returncode == 0:
+            subprocess.run(
+                ['age', '-r', _r_pub.stdout.strip(), '-o', _vault_path],
+                input=pat + '\n', capture_output=True, text=True, check=True,
+            )
+            print(f"    PAT stored to age vault: {_vault_path}", file=sys.stderr)
+    except Exception as _e:
+        print(f"    Warning: age vault store skipped: {_e}", file=sys.stderr)
+
+    print(f"PAT issued: {pat_name}  scopes: {args.scopes} — stored to keyring (token not shown)")
 
 
 if __name__ == '__main__':
