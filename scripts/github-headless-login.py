@@ -3,26 +3,27 @@
 github-headless-login.py — autonomous GitHub web login + PAT issuance
 
 Usage:
-    assemble-password.sh | python3 github-headless-login.py [--username USER] [--pat-name NAME]
+    python3 github-headless-login.py --vault-config ACCOUNT_ENV [options]
 
-Reads the account password from stdin (first line).
-Generates the TOTP code internally from the encrypted vault (via generate-totp.sh).
-Logs in to GitHub.com via the web form — no browser, no human.
-Creates a classic PAT with the requested scopes and prints it to stdout.
+Decrypts the account password internally from age-encrypted vaults.
+The plaintext credential NEVER leaves this process — no pipe, no stdin, no temp file.
+Generates TOTP internally from the encrypted vault (via generate-totp.sh).
 
-Pipe the output to:
-    gh auth login --with-token
-
-Environment:
+Environment / .env file keys:
     GITHUB_USERNAME   account to log in as (default: aurora-thesean)
-    GH_PAT_NAME       PAT name prefix   (default: aurora-agent)
-    GH_PAT_SCOPES     comma-separated   (default: repo,gist,read:org,workflow)
-    AGE_KEY           path to age key   (forwarded to generate-totp.sh)
+    CARD_ID           card shortcode e.g. P2E.1
+    AGE_KEY           path to age private key
+    VAULT_DIR         path to vault root directory
+    PATTERN_VAULT     pattern vault filename within VAULT_DIR (default: gh-pattern.age)
+    CARDS_SUBDIR      cards subdirectory within VAULT_DIR (default: cards)
+    GH_PAT_NAME       PAT name prefix (default: aurora-agent)
+    GH_PAT_SCOPES     comma-separated scopes (default: repo,gist,read:org,workflow)
     TOTP_VAULT        path to TOTP vault (forwarded to generate-totp.sh)
 
 Security:
-    - Password read from stdin; never appears in a process cmdline or temp file.
-    - TOTP read via subprocess stdout; never passed as an argument.
+    - Credentials decrypted in-process via subprocess.run(capture_output=True).
+    - The plaintext credential exists only in Python heap memory within this process.
+    - TOTP code from subprocess stdout; never passed as a cmdline arg.
     - Cookie jar is in-memory only (http.cookiejar.CookieJar).
     - No credentials written to disk at any point.
 """
@@ -30,6 +31,7 @@ Security:
 import sys
 import os
 import re
+import json
 import subprocess
 import datetime
 import argparse
@@ -38,6 +40,223 @@ import urllib.parse
 import urllib.error
 import http.cookiejar
 import html.parser
+
+
+# ---------------------------------------------------------------------------
+# In-process credential assembly (card-key-derivation, ported from shell)
+# ---------------------------------------------------------------------------
+# The credential is decrypted and assembled entirely within this process.
+# age -d is called via subprocess.run(capture_output=True); its stdout
+# is a bytes object in Python heap memory, never written to any fd visible
+# outside this process. The assembled password string is used directly
+# for HTTP requests and cleared afterwards.
+
+def _load_env_file(path):
+    """Parse a KEY=VALUE .env file. Returns dict. Expands leading ~ in values."""
+    result = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if '=' not in line:
+                    continue
+                key, _, val = line.partition('=')
+                key = key.strip()
+                val = val.strip()
+                if val.startswith('~'):
+                    val = os.path.expanduser(val)
+                result[key] = val
+    except OSError as e:
+        print(f"warning: could not read env file {path}: {e}", file=sys.stderr)
+    return result
+
+
+def _age_decrypt(vault_path, age_key_path):
+    """Decrypt an age-encrypted vault. Returns plaintext as bytes in Python heap."""
+    r = subprocess.run(
+        ['age', '-d', '-i', age_key_path, vault_path],
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"age decryption failed for {vault_path}: {r.stderr.decode(errors='replace').strip()}"
+        )
+    return r.stdout
+
+
+def _assemble_credential(card_id, age_key, vault_dir,
+                          pattern_vault='gh-pattern.age',
+                          cards_subdir='cards',
+                          token_sep=' '):
+    """Decrypt and assemble a card-key-derived credential entirely in-process.
+
+    Parameters are file paths and identifiers — never plaintext credentials.
+    The assembled password string lives only in Python heap and is returned
+    to the caller, which is responsible for clearing it after use.
+    """
+    if '.' not in card_id:
+        raise ValueError(f"card_id must be DECK_CODE.CARD_NUM (e.g. P2E.1), got: {card_id!r}")
+    deck_code, card_num = card_id.split('.', 1)
+
+    pattern_path = os.path.join(vault_dir, pattern_vault)
+    if not os.path.isfile(pattern_path):
+        raise FileNotFoundError(f"pattern vault not found: {pattern_path}")
+
+    # Resolve card vault: cards/CARD_ID.age > legacy gh-card.age
+    card_path = os.path.join(vault_dir, cards_subdir, f'{card_id}.age')
+    if not os.path.isfile(card_path):
+        legacy = os.path.join(vault_dir, 'gh-card.age')
+        if os.path.isfile(legacy):
+            print(f"note: using legacy gh-card.age for {card_id}", file=sys.stderr)
+            card_path = legacy
+        else:
+            raise FileNotFoundError(
+                f"card vault not found: {card_path}\n"
+                f"  enroll the card first: enroll-card.sh"
+            )
+
+    # Decrypt both vaults in-process
+    pattern_bytes = _age_decrypt(pattern_path, age_key)
+    card_bytes    = _age_decrypt(card_path,    age_key)
+
+    raw_pattern = pattern_bytes.decode('utf-8').strip().lstrip('/')
+    card_text   = card_bytes.decode('utf-8').strip()
+
+    # Load colors (emoji → category mapping)
+    colors_vault = os.path.join(vault_dir, 'gh-colors.age')
+    if os.path.isfile(colors_vault):
+        colors_bytes = _age_decrypt(colors_vault, age_key)
+        colors = json.loads(colors_bytes.decode('utf-8'))
+    else:
+        # Fall back to bundled colors.json in the card-key-derivation skill
+        lookup = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              '..', '..', 'card-key-derivation', 'lookup', 'colors.json')
+        with open(lookup) as f:
+            colors = json.load(f)
+
+    emoji_set = set(colors.keys())
+
+    # Strip optional deck prefix from pattern
+    first_slash = raw_pattern.find('/')
+    if first_slash > 0:
+        first_token = raw_pattern[:first_slash]
+        letter_codes = {'P','p','O','o','A','a','D','d','AP','ap'}
+        if not any(c in emoji_set for c in first_token) and first_token not in letter_codes:
+            if '.' in first_token:
+                print("warning: old pattern format (card shortcode in pattern) — "
+                      "re-enroll with enroll-pattern.sh", file=sys.stderr)
+            raw_pattern = raw_pattern[first_slash + 1:]
+
+    pattern = raw_pattern.strip('/')
+
+    # Parse card into emoji → (word, symbol) map
+    card_map = {}
+    if '/' in card_text:
+        payload = card_text.split('/', 1)[1]
+        cur_emoji, cur_chars = None, []
+        for ch in payload:
+            if ch in emoji_set:
+                if cur_emoji:
+                    info = colors[cur_emoji]
+                    card_map[info['category']] = (''.join(cur_chars).strip(), info['symbol'])
+                cur_emoji, cur_chars = ch, []
+            else:
+                cur_chars.append(ch)
+        if cur_emoji:
+            info = colors[cur_emoji]
+            card_map[info['category']] = (''.join(cur_chars).strip(), info['symbol'])
+
+    # Assemble password from pattern tokens
+    tokens = [t for t in pattern.split('/') if t]
+    parts = []
+    for token in tokens:
+        if token == '#':
+            parts.append(card_num)
+        elif token in emoji_set:
+            info = colors[token]
+            word, _ = card_map[info['category']]
+            parts.append(word.upper() if info['symbol'] else word.lower())
+        else:
+            parts.append(token)
+
+    return token_sep.join(parts)
+
+
+def _assemble_slot_credential(slot_index, age_key, vault_dir, token_sep=' '):
+    """Decrypt and assemble a credential from a rotation queue slot, entirely in-process."""
+    slot_vault = os.path.join(vault_dir, 'rotation-queue', f'{slot_index}.age')
+    if not os.path.isfile(slot_vault):
+        raise FileNotFoundError(f"rotation slot {slot_index} not found: {slot_vault}")
+
+    entry_bytes = _age_decrypt(slot_vault, age_key)
+    entry = json.loads(entry_bytes.decode('utf-8'))
+
+    card_id       = entry['card_id']
+    pattern_vault = entry['pattern_vault']   # relative path within vault_dir
+
+    return _assemble_credential(
+        card_id=card_id,
+        age_key=age_key,
+        vault_dir=vault_dir,
+        pattern_vault=pattern_vault,
+        token_sep=token_sep,
+    )
+
+
+def _resolve_vault_config(args):
+    """Merge vault config from --vault-config file, env vars, and explicit flags.
+
+    Returns a dict with keys: age_key, vault_dir, card_id, pattern_vault,
+    cards_subdir, github_username, totp_vault (and others from .env).
+    Raises SystemExit with a clear message if required keys are missing.
+    """
+    cfg = {}
+
+    # Start from .env file if given
+    if args.vault_config:
+        cfg.update(_load_env_file(args.vault_config))
+
+    # Env vars override .env file (already in os.environ when script starts)
+    for key in ('CARD_ID', 'AGE_KEY', 'VAULT_DIR', 'PATTERN_VAULT',
+                 'CARDS_SUBDIR', 'GITHUB_USERNAME', 'TOTP_VAULT'):
+        if key in os.environ:
+            cfg[key] = os.environ[key]
+
+    # Explicit CLI flags override everything
+    if args.card_id:
+        cfg['CARD_ID'] = args.card_id
+    if args.age_key:
+        cfg['AGE_KEY'] = args.age_key
+    if args.vault_dir:
+        cfg['VAULT_DIR'] = args.vault_dir
+
+    # Defaults
+    cfg.setdefault('AGE_KEY',      os.path.expanduser('~/.aurora-agent/keys/totp-key.txt'))
+    cfg.setdefault('VAULT_DIR',    os.path.expanduser('~/.aurora-agent/secrets'))
+    cfg.setdefault('PATTERN_VAULT', 'gh-pattern.age')
+    cfg.setdefault('CARDS_SUBDIR',  'cards')
+
+    # Check active-card-id file: rotation system writes this to override the enrolled default.
+    # CLI --card-id flag beats everything; the file beats the .env default.
+    if not args.card_id:  # not overridden on CLI
+        vault_dir = cfg.get('VAULT_DIR', os.path.expanduser('~/.aurora-agent/secrets'))
+        active_card_file = os.path.join(vault_dir, 'active-card-id')
+        if os.path.isfile(active_card_file):
+            with open(active_card_file) as f:
+                active = f.read().strip()
+            if active:
+                cfg['CARD_ID'] = active
+
+    # Validate required
+    missing = [k for k in ('CARD_ID', 'AGE_KEY', 'VAULT_DIR') if not cfg.get(k)]
+    if missing:
+        print(f"error: missing vault config: {', '.join(missing)}", file=sys.stderr)
+        print("  provide --vault-config ACCOUNT_ENV or set the env vars", file=sys.stderr)
+        sys.exit(1)
+
+    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +564,10 @@ def step_change_password(opener, current_password, new_password):
         fields['user[current_password]'] = current_password
         fields['user[password]'] = new_password
         fields['user[password_confirmation]'] = new_password
+    elif 'user[old_password]' in fields:
+        fields['user[old_password]'] = current_password
+        fields['user[password]'] = new_password
+        fields['user[password_confirmation]'] = new_password
     elif 'current_password' in fields:
         fields['current_password'] = current_password
         fields['password'] = new_password
@@ -540,6 +763,18 @@ def _do_login(opener, username, password):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    # Vault configuration — credential assembled in-process, never on a pipe
+    ap.add_argument('--vault-config', metavar='FILE',
+                    help='Account .env file (CARD_ID, AGE_KEY, VAULT_DIR, GITHUB_USERNAME, …)')
+    ap.add_argument('--card-id', default=None, metavar='ID',
+                    help='Card ID override (e.g. P2E.1)')
+    ap.add_argument('--age-key', default=None, metavar='FILE',
+                    help='Age private key path override')
+    ap.add_argument('--vault-dir', default=None, metavar='DIR',
+                    help='Vault root directory override')
+
+    # Session options
     ap.add_argument('--username', default=os.environ.get('GITHUB_USERNAME', 'aurora-thesean'))
     ap.add_argument('--pat-name', default=os.environ.get('GH_PAT_NAME', 'aurora-agent'))
     ap.add_argument('--scopes',
@@ -547,22 +782,58 @@ def main():
     ap.add_argument('--mode', choices=['issue-pat', 'change-password'],
                     default='issue-pat',
                     help='issue-pat (default): login + create PAT → stdout. '
-                         'change-password: login + change account password '
-                         '(stdin: line1=current password, line2=new password; '
-                         'prints "ok" to stdout on success).')
+                         'change-password: login + change account password; '
+                         'requires --new-slot-index N.')
+    ap.add_argument('--new-slot-index', type=int, default=None, metavar='N',
+                    help='Rotation queue slot index for new password (change-password mode)')
+    ap.add_argument('--dry-run-assemble', action='store_true',
+                    help='Decrypt and assemble credentials to verify vaults are readable, '
+                         'then exit without making any network requests. '
+                         'Exits 0 on success. No credential is printed.')
+
     args = ap.parse_args()
 
+    # Resolve and validate vault config
+    cfg = _resolve_vault_config(args)
+    username = cfg.get('GITHUB_USERNAME') or args.username
+
+    if args.dry_run_assemble:
+        # Verify vaults are readable without making any network request or printing credential
+        cfg = _resolve_vault_config(args)
+        _assemble_credential(
+            card_id=cfg['CARD_ID'], age_key=cfg['AGE_KEY'], vault_dir=cfg['VAULT_DIR'],
+            pattern_vault=cfg.get('PATTERN_VAULT', 'gh-pattern.age'),
+            cards_subdir=cfg.get('CARDS_SUBDIR', 'cards'),
+        )
+        print(f"  Current credential vault: OK (card {cfg['CARD_ID']})", file=sys.stderr)
+        if args.new_slot_index is not None:
+            _assemble_slot_credential(args.new_slot_index, cfg['AGE_KEY'], cfg['VAULT_DIR'])
+            print(f"  Slot {args.new_slot_index} vault: OK", file=sys.stderr)
+        return
+
     if args.mode == 'change-password':
-        current_password = sys.stdin.readline().rstrip('\n')
-        new_password     = sys.stdin.readline().rstrip('\n')
-        if not current_password or not new_password:
-            print("error: --mode change-password requires two non-empty lines on stdin "
-                  "(current password, new password)", file=sys.stderr)
+        if args.new_slot_index is None:
+            print("error: --mode change-password requires --new-slot-index N", file=sys.stderr)
             sys.exit(1)
 
-        opener, _ = make_opener()
+        # Assemble both credentials entirely in-process
+        current_password = None
+        new_password = None
         try:
-            _do_login(opener, args.username, current_password)
+            current_password = _assemble_credential(
+                card_id=cfg['CARD_ID'],
+                age_key=cfg['AGE_KEY'],
+                vault_dir=cfg['VAULT_DIR'],
+                pattern_vault=cfg.get('PATTERN_VAULT', 'gh-pattern.age'),
+                cards_subdir=cfg.get('CARDS_SUBDIR', 'cards'),
+            )
+            new_password = _assemble_slot_credential(
+                slot_index=args.new_slot_index,
+                age_key=cfg['AGE_KEY'],
+                vault_dir=cfg['VAULT_DIR'],
+            )
+            opener, _ = make_opener()
+            _do_login(opener, username, current_password)
             step_change_password(opener, current_password, new_password)
         finally:
             current_password = None
@@ -572,22 +843,24 @@ def main():
         return
 
     # Default: issue-pat
-    password = sys.stdin.readline().rstrip('\n')
-    if not password:
-        print("error: empty password on stdin", file=sys.stderr)
-        sys.exit(1)
-
-    scopes = [s.strip() for s in args.scopes.split(',') if s.strip()]
-    pat_name = f"{args.pat_name}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
-
-    opener, _ = make_opener()
-
+    password = None
     try:
-        _do_login(opener, args.username, password)
+        password = _assemble_credential(
+            card_id=cfg['CARD_ID'],
+            age_key=cfg['AGE_KEY'],
+            vault_dir=cfg['VAULT_DIR'],
+            pattern_vault=cfg.get('PATTERN_VAULT', 'gh-pattern.age'),
+            cards_subdir=cfg.get('CARDS_SUBDIR', 'cards'),
+        )
+
+        scopes = [s.strip() for s in args.scopes.split(',') if s.strip()]
+        pat_name = f"{args.pat_name}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
+
+        opener, _ = make_opener()
+        _do_login(opener, username, password)
         pat = step_create_pat(opener, pat_name, scopes, password=password)
 
     finally:
-        # Explicitly clear the password from local scope
         password = None
 
     # PAT to stdout — caller pipes to: gh auth login --with-token
