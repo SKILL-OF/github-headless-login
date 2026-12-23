@@ -634,15 +634,21 @@ def step_revoke_pat(opener, name, password=None):
         loc = resp.geturl()
 
     text = body.decode('utf-8', errors='replace')
-    name_idx = text.find(name)
-    if name_idx < 0:
+    exact = list(re.finditer(r'>\s*' + re.escape(name) + r'\s*<', text))
+    if not exact:
         raise RuntimeError(f"PAT '{name}' not found on tokens page — already revoked?")
+    if len(exact) > 1:
+        raise RuntimeError(f"PAT name '{name}' matches {len(exact)} tokens; refusing to guess")
 
-    # Find the delete form action near the token name
-    window = text[max(0, name_idx - 2000):name_idx + 2000]
+    name_idx = exact[0].start()
+    row_start = text.rfind('<li', 0, name_idx)
+    row_end = text.find('</li>', name_idx)
+    if row_start < 0 or row_end < 0:
+        raise RuntimeError(f"Could not bound the token row for '{name}'")
+    window = text[row_start:row_end]
     form_matches = re.findall(r'action="(/settings/tokens/(\d+))"', window)
-    if not form_matches:
-        raise RuntimeError(f"Delete form for '{name}' not found near token name on page")
+    if len(form_matches) != 1:
+        raise RuntimeError(f"Expected one delete form in '{name}' row, found {len(form_matches)}")
 
     action_path, token_id = form_matches[0]
     delete_url = BASE + action_path
@@ -689,9 +695,6 @@ def step_create_pat(opener, name, scopes, password=None):
         print("    Delay no longer available — completing TOTP verification for checkup...", file=sys.stderr)
         resp2 = get(opener, BASE + '/settings/two_factor_checkup', referer=final)
         body2 = resp2.read()
-        open('/tmp/gh-checkup-totp-page.html', 'wb').write(body2)
-        p_dbg = AllFormsParser(); p_dbg.feed(body2.decode('utf-8', errors='replace'))
-        print(f"    Checkup TOTP forms: {[(f['action'], list(f['fields'].keys())) for f in p_dbg.forms]}", file=sys.stderr)
         action2, fields2 = parse_form(body2, want_field='otp')
         if not fields2:
             action2, fields2 = parse_form(body2)
@@ -707,8 +710,6 @@ def step_create_pat(opener, name, scopes, password=None):
         # Re-fetch checkup page for fresh authenticity_token after wait
         resp2 = get(opener, BASE + '/settings/two_factor_checkup', referer=final)
         body2 = resp2.read()
-        p_dbg2 = AllFormsParser(); p_dbg2.feed(body2.decode('utf-8', errors='replace'))
-        print(f"    Re-fetched checkup forms: {[(f['action'], list(f['fields'].keys())) for f in p_dbg2.forms]}", file=sys.stderr)
         action2, fields2 = parse_form(body2, want_field='otp')
         if not fields2:
             action2, fields2 = parse_form(body2)
@@ -774,14 +775,6 @@ def step_create_pat(opener, name, scopes, password=None):
     if token_val:
         return token_val
 
-    # Dump body to temp file for diagnosis (filtered to exclude sensitive content)
-    dump_path = '/tmp/gh-pat-response.html'
-    try:
-        with open(dump_path, 'wb') as f:
-            f.write(body_bytes)
-        print(f"    Body dumped to {dump_path} ({len(body_bytes)} bytes)", file=sys.stderr)
-    except Exception:
-        pass
 
     # Not found — extract error messages (strip HTML/SVG tags to get plain text)
     import re, html as _html
