@@ -3,8 +3,8 @@
 
 Firefox encrypts the stored login itself: a headless Firefox on a temporary copy of the
 profile is driven over its Marionette socket (localhost) and calls Services.logins from
-chrome context. The updated logins.json is then copied back into the real profile.
-The live profile's session state is never touched.
+chrome context. The updated logins.json is then swapped into the real profile after a
+backup. Firefox must be closed for the write, so it is SIGTERMed and relaunched.
 """
 import configparser
 import json
@@ -38,7 +38,9 @@ Services.logins.searchLoginsAsync({origin: host, formActionOrigin: host}).then(f
             .createInstance(Components.interfaces.nsILoginInfo);
         info.init(host, host, null, old.username, pass, old.usernameField, old.passwordField);
         Services.logins.removeLogin(old);
-        return Services.logins.addLoginAsync(info).then(() => old.username);
+        return Services.logins.addLoginAsync(info).catch(function (e) {
+            return Services.logins.addLoginAsync(old).then(() => { throw e; });
+        }).then(() => old.username);
     })).then(function (updated) { done(updated); });
 }).catch(function (e) { done("error: " + e); });
 """
@@ -175,16 +177,21 @@ def list_github_usernames():
 
 def save_github_logins(password, aliases):
     profile = install_profile_dir()
-    closed = close_firefox()
+    closed = []
     try:
+        closed = close_firefox()
         updated, new_logins = _run_in_temp_profile(profile, UPDATE_JS, [GITHUB_HOST, password, aliases])
-        if not updated:
-            raise RuntimeError('no saved Firefox GitHub login matches the given aliases; nothing written')
-        live = os.path.join(profile, 'logins.json')
-        backup = f'{live}.pre-agent-{time.strftime("%Y%m%d-%H%M%S")}'
-        shutil.copy2(live, backup)
-        shutil.copy2(new_logins, live)
-        shutil.rmtree(os.path.dirname(new_logins), ignore_errors=True)
+        try:
+            if not updated:
+                raise RuntimeError('no saved Firefox GitHub login matches the given aliases; nothing written')
+            live = os.path.join(profile, 'logins.json')
+            backup = f'{live}.pre-agent-{time.strftime("%Y%m%d-%H%M%S")}'
+            shutil.copy2(live, backup)
+            staged = live + '.tmp-agent'
+            shutil.copy2(new_logins, staged)
+            os.replace(staged, live)
+        finally:
+            shutil.rmtree(os.path.dirname(new_logins), ignore_errors=True)
     finally:
         if closed:
             launch_firefox(closed)
