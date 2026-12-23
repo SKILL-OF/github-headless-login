@@ -165,21 +165,22 @@ def _run_in_temp_profile(profile, script, args):
 
 def list_github_usernames():
     profile = install_profile_dir()
-    closed = close_firefox()
+    running = _running_binaries()
     try:
+        close_firefox()
         result, new_logins = _run_in_temp_profile(profile, LIST_JS, [GITHUB_HOST])
         shutil.rmtree(os.path.dirname(new_logins), ignore_errors=True)
     finally:
-        if closed:
-            launch_firefox(closed)
+        if running:
+            launch_firefox(running)
     return result
 
 
 def save_github_logins(password, aliases):
     profile = install_profile_dir()
-    closed = []
+    running = _running_binaries()
     try:
-        closed = close_firefox()
+        close_firefox()
         updated, new_logins = _run_in_temp_profile(profile, UPDATE_JS, [GITHUB_HOST, password, aliases])
         try:
             if not updated:
@@ -193,6 +194,6 @@ def save_github_logins(password, aliases):
         finally:
             shutil.rmtree(os.path.dirname(new_logins), ignore_errors=True)
     finally:
-        if closed:
-            launch_firefox(closed)
+        if running:
+            launch_firefox(running)
     return updated
