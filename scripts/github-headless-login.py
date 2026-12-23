@@ -861,7 +861,8 @@ def main():
 
     # Session options
     ap.add_argument('--username', default=os.environ.get('GITHUB_USERNAME', 'aurora-thesean'))
-    ap.add_argument('--pat-name', default=os.environ.get('GH_PAT_NAME', 'aurora-agent'))
+    ap.add_argument('--pat-name', default=os.environ.get('GH_PAT_NAME'),
+                    help='issue-pat: name prefix (timestamp appended). revoke-pat: exact token name, required.')
     ap.add_argument('--scopes',
                     default=os.environ.get('GH_PAT_SCOPES', 'repo,gist,read:org,workflow'))
     ap.add_argument('--mode', choices=['issue-pat', 'change-password', 'revoke-pat', 'save-firefox-login'],
@@ -902,6 +903,8 @@ def main():
         return
 
     if args.mode == 'revoke-pat':
+        if not args.pat_name:
+            ap.error('revoke-pat requires --pat-name (exact token name) or GH_PAT_NAME')
         password = None
         try:
             password = _assemble_credential(
@@ -914,10 +917,10 @@ def main():
             opener, _ = make_opener()
             _do_login(opener, username, password)
             step_revoke_pat(opener, args.pat_name, password=password)
+            print(f"Revoked: {args.pat_name}")
+            return
         finally:
             password = None
-        print(f"Revoked: {args.pat_name}")
-        return
 
     if args.mode == 'save-firefox-login':
         if args.slot_index is None:
@@ -977,7 +980,7 @@ def main():
         )
 
         scopes = [s.strip() for s in args.scopes.split(',') if s.strip()]
-        pat_name = f"{args.pat_name}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
+        pat_name = f"{args.pat_name or 'aurora-agent'}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
 
         opener, _ = make_opener()
         _do_login(opener, username, password)
